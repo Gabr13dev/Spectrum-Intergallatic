@@ -211,6 +211,16 @@
     cursor:pointer;
   }
 
+  /* ── Video mode ── */
+  #videoEl{
+    display:none; width:100%; max-height:420px;
+    border-radius:8px; background:#000; object-fit:contain;
+    margin-bottom:8px;
+  }
+  .panel.has-video #videoEl{ display:block; }
+  .panel.has-video .divider,
+  .panel.has-video .dividerHz{ display:none; }
+
   .footer{ padding:10px 14px; color:#93a4bb; background:#0f1218; border-top:1px solid #202633 }
 
   @media (max-width:820px){
@@ -276,6 +286,8 @@
         <span class="divider" aria-hidden="true"></span>
         <span class="dividerHz">Hz</span>
 
+        <video id="videoEl" playsinline></video>
+
         <div id="balanceWrap" aria-hidden="true">
             <span class="balanceLabel left">L</span>
             <div id="balanceTrack"></div>
@@ -323,7 +335,7 @@
             <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
           </div>
 
-          <input id="filePick" type="file" accept="audio/*" hidden>
+          <input id="filePick" type="file" accept="audio/*,video/*" hidden>
         </div>
 
       </div>
@@ -446,8 +458,11 @@ function paintColumn(ci, level, peak){
 /* ======= Web Audio: medidores ======= */
 const audioEl   = document.getElementById('audio');
 const cdIconEl  = document.getElementById('cdIcon');
+const videoEl   = document.getElementById('videoEl');
+const panelEl   = document.querySelector('.panel');
+let   activeEl  = audioEl;
 
-let audioCtx, srcNode, splitter, analyserL, analyserR, dataL, dataR, rafId;
+let audioCtx, srcNodeAudio, srcNodeVideo, currentSrc, splitter, analyserL, analyserR, dataL, dataR, rafId;
 const FFT_SIZE   = 1024;
 const SMOOTHING  = 0.15;
 let   DECAY      = 0.00;
@@ -464,18 +479,24 @@ function initState(){
 function ensureCtx(){ if (!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)(); }
 function disconnect(){
   if (rafId) cancelAnimationFrame(rafId);
-  try{ srcNode?.disconnect(); splitter?.disconnect(); analyserL?.disconnect(); analyserR?.disconnect(); }catch(e){}
+  try{ currentSrc?.disconnect(); splitter?.disconnect(); analyserL?.disconnect(); analyserR?.disconnect(); }catch(e){}
 }
-function connectElement(){
+function connectElement(el){
   ensureCtx(); disconnect();
-  srcNode  = audioCtx.createMediaElementSource(audioEl);
+  if (el === videoEl){
+    if (!srcNodeVideo) srcNodeVideo = audioCtx.createMediaElementSource(videoEl);
+    currentSrc = srcNodeVideo;
+  } else {
+    if (!srcNodeAudio) srcNodeAudio = audioCtx.createMediaElementSource(audioEl);
+    currentSrc = srcNodeAudio;
+  }
   splitter = audioCtx.createChannelSplitter(2);
   analyserL = audioCtx.createAnalyser(); analyserR = audioCtx.createAnalyser();
   for (const an of [analyserL, analyserR]){
     an.fftSize = FFT_SIZE; an.smoothingTimeConstant = SMOOTHING; an.minDecibels=-90; an.maxDecibels=-10;
   }
-  srcNode.connect(splitter); splitter.connect(analyserL,0); splitter.connect(analyserR,1);
-  srcNode.connect(audioCtx.destination);
+  currentSrc.connect(splitter); splitter.connect(analyserL,0); splitter.connect(analyserR,1);
+  currentSrc.connect(audioCtx.destination);
   dataL = new Uint8Array(analyserL.frequencyBinCount);
   dataR = new Uint8Array(analyserR.frequencyBinCount);
   startLoop();
@@ -553,21 +574,33 @@ filePick.addEventListener('change', e=>{
   marqueeEl.textContent = name || 'Audio Track';
   marqueeEl.style.animation='none'; void marqueeEl.offsetWidth; marqueeEl.style.animation='';
 
-  audioEl.srcObject=null; audioEl.src=URL.createObjectURL(file);
-  audioEl.play().catch(()=>{});
+  const isVideo = file.type.startsWith('video/');
+  if (isVideo){
+    panelEl.classList.add('has-video');
+    audioEl.pause(); audioEl.src='';
+    videoEl.srcObject=null; videoEl.src=URL.createObjectURL(file);
+    activeEl = videoEl;
+  } else {
+    panelEl.classList.remove('has-video');
+    videoEl.pause(); videoEl.src='';
+    audioEl.srcObject=null; audioEl.src=URL.createObjectURL(file);
+    activeEl = audioEl;
+  }
+  connectElement(activeEl);
+  activeEl.play().catch(()=>{});
   currentTrack=((currentTrack)%totalTracks)+1; updateCdTrack();
 });
 
 /* Toggle Play/Pause (mesmo botão + troca de ícone) */
 btnToggle.addEventListener('click', ()=>{
-  if (audioEl.paused){ audioEl.play().catch(()=>{}); }
-  else { audioEl.pause(); }
+  if (activeEl.paused){ activeEl.play().catch(()=>{}); }
+  else { activeEl.pause(); }
 });
 btnStop.addEventListener('click', ()=>{
-  audioEl.pause(); audioEl.currentTime=0;
+  activeEl.pause(); activeEl.currentTime=0;
 });
 window.addEventListener('keydown', e=>{
-  if(e.code==='Space'){ e.preventDefault(); audioEl.paused ? audioEl.play().catch(()=>{}) : audioEl.pause(); }
+  if(e.code==='Space'){ e.preventDefault(); activeEl.paused ? activeEl.play().catch(()=>{}) : activeEl.pause(); }
 });
 
 /* Atualiza ícone e rotação do CD conforme estado */
@@ -576,17 +609,16 @@ function setPlayingUI(playing){
   toggleIcon.classList.toggle('fa-pause', playing);
   cdIconEl.classList.toggle('spinning', playing);
 }
-audioEl.addEventListener('play', ()=>{
-  if (!audioCtx || !srcNode) connectElement();
-  setPlayingUI(true);
+[audioEl, videoEl].forEach(el=>{
+  el.addEventListener('play',  ()=> setPlayingUI(true));
+  el.addEventListener('pause', ()=> setPlayingUI(false));
+  el.addEventListener('ended', ()=> setPlayingUI(false));
 });
-audioEl.addEventListener('pause', ()=> setPlayingUI(false));
-audioEl.addEventListener('ended', ()=> { setPlayingUI(false); });
 
 /* Tempo e SEEK */
 let seeking = false;
 function updateTime(){
-  const cur = audioEl.currentTime||0, dur = audioEl.duration||0;
+  const cur = activeEl.currentTime||0, dur = activeEl.duration||0;
   timeNowEl.textContent = mmss(cur);
   timeTotEl.textContent = mmss(dur);
   if (isFinite(dur) && dur>0){
@@ -601,11 +633,11 @@ requestAnimationFrame(updateTime);
 seekEl.addEventListener('pointerdown', ()=> seeking = true);
 seekEl.addEventListener('pointerup',   ()=> seeking = false);
 seekEl.addEventListener('input', ()=>{
-  const dur = audioEl.duration||0;
+  const dur = activeEl.duration||0;
   if (isFinite(dur) && dur>0){
     const ratio = Number(seekEl.value)/1000;
     seekEl.style.setProperty('--seek', `${ratio*100}%`);
-    audioEl.currentTime = ratio * dur; // scrubbing em tempo real
+    activeEl.currentTime = ratio * dur; // scrubbing em tempo real
   }
 });
 
